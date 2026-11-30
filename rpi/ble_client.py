@@ -4,7 +4,7 @@ import struct
 import uuid
 from bleak import BleakClient, BleakGATTCharacteristic, BleakScanner
 from bleak.exc import BleakError
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 
 address = "C4:9E:7E:18:A6:A1"
 device_id = None
@@ -20,32 +20,6 @@ async def main(address):
         while True:
             notification_received = asyncio.Event()
 
-            def on_notification(sender: BleakGATTCharacteristic, data: bytearray):
-                notification_received.set()
-
-                rows = []
-                for values in struct.iter_unpack(PACKET_FORMAT, data):
-                    (
-                        batch_id, sample_id,
-                        accel_x, accel_y, accel_z,
-                        gyro_x, gyro_y, gyro_z,
-                        mag_x, mag_y, mag_z,
-                    ) = values
-                    placeholder_timestamp = datetime.now(UTC).isoformat(timespec="milliseconds")
-                    row = (
-                        device_id, session_id, sample_id,
-                        placeholder_timestamp, # TODO still need to backcalculate sample timestamps for the column "estimated_at_utc"
-                        accel_x, accel_y, accel_z,
-                        gyro_x, gyro_y, gyro_z,
-                        mag_x, mag_y, mag_z,
-                    )
-                    rows.append(row)
-                print(f"END BATCH #{batch_id} for {device_id} with session ID {session_id}")
-                with db:
-                    statement = "INSERT INTO imu_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                    db.executemany(statement, rows)
-                
-
             try:
                 device = await BleakScanner.find_device_by_address(address, timeout=5)
                 if device is None:
@@ -57,6 +31,41 @@ async def main(address):
                     print(f"Connected to {address}")
                     print(f"Device ID: {device_id}")
                     print(f"Session ID: {session_id}")
+
+                    def on_notification(sender: BleakGATTCharacteristic, data: bytearray):
+                        notification_received.set()
+                        received_at = datetime.now(UTC)
+
+                        samples = list(struct.iter_unpack(PACKET_FORMAT, data))
+                        if not samples:
+                            return
+                        last_sample_id = samples[-1][1]
+                        last_sample_timestamp = received_at
+
+                        rows = []
+                        for values in samples:
+                            (
+                                batch_id, sample_id,
+                                accel_x, accel_y, accel_z,
+                                gyro_x, gyro_y, gyro_z,
+                                mag_x, mag_y, mag_z,
+                            ) = values
+                            sample_estimated_timestamp = last_sample_timestamp - timedelta(
+                                milliseconds = 100 * (last_sample_id - sample_id)
+                            )
+                            row = (
+                                device_id, session_id, sample_id,
+                                sample_estimated_timestamp.isoformat(timespec="milliseconds"),
+                                accel_x, accel_y, accel_z,
+                                gyro_x, gyro_y, gyro_z,
+                                mag_x, mag_y, mag_z,
+                            )
+                            rows.append(row)
+
+                        print(f"END BATCH #{batch_id} for {device_id} with session ID {session_id}")
+                        with db:
+                            statement = "INSERT INTO imu_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                            db.executemany(statement, rows)
 
                     await client.start_notify(CHARACTERISTIC_UUID, on_notification)
                     print("Subscribed to notifications")
