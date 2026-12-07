@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>IMU Client</title>
+  </head>
+  <body>
+    <h1>IMU Client</h1>
+    <button id="start-button" type="button" disabled>Start Client</button>
+    <button id="stop-button" type="button" disabled>Stop Client</button>
+    <p id="status">Connecting to the Raspberry Pi...</p>
+
+    <div>Session ID: <span id="session-id">--</span></div>
+    <div>Batch ID: <span id="batch-id">--</span></div>
+    <div>Sample ID: <span id="sample-id">--</span></div>
+    <div>Accelerometer (m/s^2):</div>
+    <div>&nbsp;&nbsp;X: <span id="accel-x">--</span></div>
+    <div>&nbsp;&nbsp;Y: <span id="accel-y">--</span></div>
+    <div>&nbsp;&nbsp;Z: <span id="accel-z">--</span></div>
+    <div>Gyroscope: (rad/s)</div>
+    <div>&nbsp;&nbsp;X: <span id="gyro-x">--</span></div>
+    <div>&nbsp;&nbsp;Y: <span id="gyro-y">--</span></div>
+    <div>&nbsp;&nbsp;Z: <span id="gyro-z">--</span></div>
+    <div>Magnetometer (uT):</div>
+    <div>&nbsp;&nbsp;X: <span id="mag-x">--</span></div>
+    <div>&nbsp;&nbsp;Y: <span id="mag-y">--</span></div>
+    <div>&nbsp;&nbsp;Z: <span id="mag-z">--</span></div>
+
+    <script>
+      const startButton = document.getElementById("start-button");
+      const stopButton = document.getElementById("stop-button");
+      const status = document.getElementById("status");
+      const sessionId = document.getElementById("session-id");
+      const batchId = document.getElementById("batch-id");
+      const sampleId = document.getElementById("sample-id");
+      const accelX = document.getElementById("accel-x");
+      const accelY = document.getElementById("accel-y");
+      const accelZ = document.getElementById("accel-z");
+      const gyroX = document.getElementById("gyro-x");
+      const gyroY = document.getElementById("gyro-y");
+      const gyroZ = document.getElementById("gyro-z");
+      const magX = document.getElementById("mag-x");
+      const magY = document.getElementById("mag-y");
+      const magZ = document.getElementById("mag-z");
+      const events = new EventSource("/api/events");
+      let eventsConnected = false;
+      let clientStarted = false;
+      let clientStopping = false;
+      let clientFailed = false;
+
+      function updateButtons() {
+        startButton.disabled = !eventsConnected || clientStarted || clientStopping;
+        stopButton.disabled = !eventsConnected || !clientStarted || clientStopping;
+      }
+
+      function formatSensorValue(value) {
+        return Number(value).toFixed(2);
+      }
+
+      events.onopen = () => {
+        eventsConnected = true;
+        updateButtons();
+        if (!clientStarted) {
+          status.textContent = "Ready to start.";
+        }
+      };
+
+      events.onerror = () => {
+        eventsConnected = false;
+        updateButtons();
+        status.textContent = "Connection to the Raspberry Pi was lost.";
+      };
+
+      events.onmessage = (message) => {
+        const event = JSON.parse(message.data);
+
+        if (event.type === "session") {
+          clientStarted = true;
+          clientStopping = false;
+          clientFailed = false;
+          updateButtons();
+          sessionId.textContent = event.session_id;
+          batchId.textContent = "--";
+          sampleId.textContent = "--";
+          accelX.textContent = "--";
+          accelY.textContent = "--";
+          accelZ.textContent = "--";
+          gyroX.textContent = "--";
+          gyroY.textContent = "--";
+          gyroZ.textContent = "--";
+          magX.textContent = "--";
+          magY.textContent = "--";
+          magZ.textContent = "--";
+          status.textContent = "Connected; waiting for IMU data.";
+        } else if (event.type === "batch") {
+          clientStarted = true;
+          clientStopping = false;
+          updateButtons();
+          sessionId.textContent = event.session_id;
+          batchId.textContent = event.batch_id;
+          sampleId.textContent = event.sample_id;
+          accelX.textContent = formatSensorValue(event.accel.x);
+          accelY.textContent = formatSensorValue(event.accel.y);
+          accelZ.textContent = formatSensorValue(event.accel.z);
+          gyroX.textContent = formatSensorValue(event.gyro.x);
+          gyroY.textContent = formatSensorValue(event.gyro.y);
+          gyroZ.textContent = formatSensorValue(event.gyro.z);
+          magX.textContent = formatSensorValue(event.mag.x);
+          magY.textContent = formatSensorValue(event.mag.y);
+          magZ.textContent = formatSensorValue(event.mag.z);
+          status.textContent = "Receiving IMU data.";
+        } else if (event.type === "status") {
+          if (event.message === "Stopping client...") {
+            clientStopping = true;
+            updateButtons();
+          }
+          status.textContent = event.message;
+        } else if (event.type === "error") {
+          clientFailed = true;
+          status.textContent = event.message;
+          clientStarted = false;
+          clientStopping = false;
+          updateButtons();
+        } else if (event.type === "stopped") {
+          if (!clientFailed) {
+            status.textContent = "Client stopped.";
+          }
+          clientStarted = false;
+          clientStopping = false;
+          updateButtons();
+        }
+      };
+
+      startButton.addEventListener("click", async () => {
+        clientFailed = false;
+        startButton.disabled = true;
+        status.textContent = "Starting client...";
+        try {
+          const response = await fetch("/api/start", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok) {
+            throw new Error(result.error || "Unable to start the client.");
+          }
+          clientStarted = true;
+          clientStopping = false;
+          updateButtons();
+        } catch (error) {
+          status.textContent = error.message;
+          clientStarted = false;
+          clientStopping = false;
+          updateButtons();
+        }
+      });
+
+      stopButton.addEventListener("click", async () => {
+        clientStopping = true;
+        updateButtons();
+        status.textContent = "Stopping client...";
+        try {
+          const response = await fetch("/api/stop", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok) {
+            throw new Error(result.error || "Unable to stop the client.");
+          }
+        } catch (error) {
+          status.textContent = error.message;
+          clientStopping = false;
+          updateButtons();
+        }
+      });
+    </script>
+  </body>
+</html>
