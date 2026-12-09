@@ -15,6 +15,21 @@
     <div>Batch ID: <span id="batch-id">--</span></div>
     <div>Sample ID: <span id="sample-id">--</span></div>
     <div>
+      <label for="sensitivity-slider">Bad posture threshold:</label>
+    </div>
+    <div>
+      <input
+        id="sensitivity-slider"
+        type="range"
+        min="5"
+        max="30"
+        step="1"
+        value="10"
+        disabled
+      >
+    </div>
+    <div><span id="sensitivity-value">10°</span></div>
+    <div>
       Posture:
       <span
         id="posture-indicator"
@@ -44,6 +59,8 @@
       const sessionId = document.getElementById("session-id");
       const batchId = document.getElementById("batch-id");
       const sampleId = document.getElementById("sample-id");
+      const sensitivitySlider = document.getElementById("sensitivity-slider");
+      const sensitivityValue = document.getElementById("sensitivity-value");
       const postureIndicator = document.getElementById("posture-indicator");
       const postureLabel = document.getElementById("posture-label");
       const accelX = document.getElementById("accel-x");
@@ -60,10 +77,13 @@
       let clientStarted = false;
       let clientStopping = false;
       let clientFailed = false;
+      let latestBatch = null;
+      let baselineAcceleration = null;
 
       function updateButtons() {
         startButton.disabled = !eventsConnected || clientStarted || clientStopping;
         stopButton.disabled = !eventsConnected || !clientStarted || clientStopping;
+        sensitivitySlider.disabled = !eventsConnected;
       }
 
       function formatSensorValue(value) {
@@ -87,7 +107,62 @@
         postureLabel.textContent = label;
       }
 
+      function vectorMagnitude(vector) {
+        if (
+          !vector
+          || !["x", "y", "z"].every((axis) => Number.isFinite(vector[axis]))
+        ) {
+          return null;
+        }
+
+        const magnitude = Math.hypot(vector.x, vector.y, vector.z);
+        return Number.isFinite(magnitude) && magnitude > 0 ? magnitude : null;
+      }
+
+      function updatePosture() {
+        if (!latestBatch) {
+          setPosture("unknown", "Waiting for baseline");
+          return;
+        }
+
+        const acceleration = latestBatch.accel;
+        const accelerationMagnitude = vectorMagnitude(acceleration);
+        if (accelerationMagnitude === null) {
+          setPosture("unknown", "Unable to evaluate posture");
+          return;
+        }
+
+        const baseline = latestBatch.baseline_accel || baselineAcceleration;
+        const baselineMagnitude = vectorMagnitude(baseline);
+        if (baselineMagnitude === null) {
+          setPosture("unknown", "Waiting for baseline");
+          return;
+        }
+        if (latestBatch.baseline_captured) {
+          setPosture("good", "Good posture (baseline captured)");
+          return;
+        }
+
+        const dotProduct = (
+          baseline.x * acceleration.x
+          + baseline.y * acceleration.y
+          + baseline.z * acceleration.z
+        );
+        const cosine = Math.max(
+          -1,
+          Math.min(1, dotProduct / (baselineMagnitude * accelerationMagnitude)),
+        );
+        const deviationDegrees = Math.acos(cosine) * (180 / Math.PI);
+        if (deviationDegrees > Number(sensitivitySlider.value) + 1e-9) {
+          setPosture("bad", "Bad posture");
+        } else {
+          setPosture("good", "Good posture");
+        }
+      }
+
       function renderBatch(event) {
+        latestBatch = event;
+        baselineAcceleration = event.baseline_accel;
         batchId.textContent = event.batch_id;
         sampleId.textContent = event.sample_id;
         accelX.textContent = formatSensorValue(event.accel.x);
@@ -99,10 +174,12 @@
         magX.textContent = formatSensorValue(event.mag.x);
         magY.textContent = formatSensorValue(event.mag.y);
         magZ.textContent = formatSensorValue(event.mag.z);
-        setPosture(event.posture.state, event.posture.label);
+        updatePosture();
       }
 
       function resetReadings() {
+        latestBatch = null;
+        baselineAcceleration = null;
         batchId.textContent = "--";
         sampleId.textContent = "--";
         accelX.textContent = "--";
@@ -131,11 +208,12 @@
         }
 
         sessionId.textContent = event.session_id;
+        baselineAcceleration = event.baseline_accel;
         if (event.latest_batch) {
           renderBatch(event.latest_batch);
         } else {
           resetReadings();
-          setPosture(event.posture.state, event.posture.label);
+          setPosture("unknown", "Waiting for baseline");
         }
         status.textContent = event.status;
       }
@@ -208,6 +286,11 @@
           clientStopping = false;
           updateButtons();
         }
+      });
+
+      sensitivitySlider.addEventListener("input", () => {
+        sensitivityValue.textContent = `${sensitivitySlider.value}°`;
+        updatePosture();
       });
 
       stopButton.addEventListener("click", async () => {

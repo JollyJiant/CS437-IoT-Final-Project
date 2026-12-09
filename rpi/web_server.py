@@ -15,40 +15,10 @@ from ble_client import Vector3, main as run_ble_client
 
 HOST = "0.0.0.0"
 PORT = 8000
-POSTURE_THRESHOLD_DEGREES = 10
-POSTURE_THRESHOLD_EPSILON_DEGREES = 1e-9
 WEB_PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-
-def posture_from_acceleration(
-    baseline: Vector3 | None,
-    acceleration: Vector3,
-) -> tuple[Vector3 | None, str, str]:
-    if not all(math.isfinite(value) for value in acceleration):
-        return baseline, "unknown", "Unable to evaluate posture"
-
-    magnitude = math.hypot(*acceleration)
-    if magnitude == 0:
-        return baseline, "unknown", "Unable to evaluate posture"
-
-    if baseline is None:
-        return acceleration, "good", "Good posture (baseline captured)"
-
-    baseline_magnitude = math.hypot(*baseline)
-    if not math.isfinite(baseline_magnitude) or baseline_magnitude == 0:
-        return baseline, "unknown", "Unable to evaluate posture"
-
-    dot_product = sum(reference * current for reference, current in zip(baseline, acceleration))
-    cosine = max(-1.0, min(1.0, dot_product / (baseline_magnitude * magnitude)))
-    deviation_degrees = math.degrees(math.acos(cosine))
-    if deviation_degrees > (
-        POSTURE_THRESHOLD_DEGREES + POSTURE_THRESHOLD_EPSILON_DEGREES
-    ):
-        return baseline, "bad", "Bad posture"
-    return baseline, "good", "Good posture"
 
 
 class EventHub:
@@ -79,14 +49,17 @@ class EventHub:
 
     def _snapshot_locked(self, event_type: str = "snapshot") -> dict[str, Any]:
         if self._session is None:
-            return {"type": event_type, "running": False}
+            return {
+                "type": event_type,
+                "running": False,
+            }
 
         return {
             "type": event_type,
             "running": True,
             "session_id": self._session["session_id"],
             "status": self._session["status"],
-            "posture": self._session["posture"],
+            "baseline_accel": self._session["baseline_accel"],
             "latest_batch": self._session["latest_batch"],
         }
 
@@ -96,10 +69,7 @@ class EventHub:
                 "session_id": session_id,
                 "status": "Starting client...",
                 "baseline": None,
-                "posture": {
-                    "state": "unknown",
-                    "label": "Waiting for baseline",
-                },
+                "baseline_accel": None,
                 "latest_batch": None,
             }
             self._publish_locked(self._snapshot_locked("session"))
@@ -142,11 +112,19 @@ class EventHub:
             if self._session is None or self._session["session_id"] != session_id:
                 return
 
-            baseline, state, label = posture_from_acceleration(
-                self._session["baseline"], accel
-            )
-            self._session["baseline"] = baseline
-            self._session["posture"] = {"state": state, "label": label}
+            baseline = self._session["baseline"]
+            baseline_captured = False
+            if baseline is None and all(math.isfinite(value) for value in accel):
+                magnitude = math.hypot(*accel)
+                if math.isfinite(magnitude) and magnitude > 0:
+                    baseline = accel
+                    self._session["baseline"] = baseline
+                    self._session["baseline_accel"] = {
+                        "x": accel[0],
+                        "y": accel[1],
+                        "z": accel[2],
+                    }
+                    baseline_captured = True
             event = {
                 "type": "batch",
                 "session_id": session_id,
@@ -155,7 +133,8 @@ class EventHub:
                 "accel": {"x": accel[0], "y": accel[1], "z": accel[2]},
                 "gyro": {"x": gyro[0], "y": gyro[1], "z": gyro[2]},
                 "mag": {"x": mag[0], "y": mag[1], "z": mag[2]},
-                "posture": self._session["posture"],
+                "baseline_accel": self._session["baseline_accel"],
+                "baseline_captured": baseline_captured,
             }
             self._session["latest_batch"] = event
             self._publish_locked(event)
