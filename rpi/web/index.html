@@ -14,6 +14,16 @@
     <div>Session ID: <span id="session-id">--</span></div>
     <div>Batch ID: <span id="batch-id">--</span></div>
     <div>Sample ID: <span id="sample-id">--</span></div>
+    <div>
+      Posture:
+      <span
+        id="posture-indicator"
+        role="img"
+        aria-label="Posture unknown"
+        style="display:inline-block;width:1em;height:1em;background-color:gray;vertical-align:middle;"
+      ></span>
+      <span id="posture-label">Waiting for baseline</span>
+    </div>
     <div>Accelerometer (m/s^2):</div>
     <div>&nbsp;&nbsp;X: <span id="accel-x">--</span></div>
     <div>&nbsp;&nbsp;Y: <span id="accel-y">--</span></div>
@@ -34,6 +44,8 @@
       const sessionId = document.getElementById("session-id");
       const batchId = document.getElementById("batch-id");
       const sampleId = document.getElementById("sample-id");
+      const postureIndicator = document.getElementById("posture-indicator");
+      const postureLabel = document.getElementById("posture-label");
       const accelX = document.getElementById("accel-x");
       const accelY = document.getElementById("accel-y");
       const accelZ = document.getElementById("accel-z");
@@ -58,6 +70,76 @@
         return Number(value).toFixed(2);
       }
 
+      function setPosture(state, label) {
+        const colors = {
+          unknown: "gray",
+          good: "green",
+          bad: "red",
+        };
+        const descriptions = {
+          unknown: "Posture unknown",
+          good: "Good posture",
+          bad: "Bad posture",
+        };
+
+        postureIndicator.style.backgroundColor = colors[state];
+        postureIndicator.setAttribute("aria-label", descriptions[state]);
+        postureLabel.textContent = label;
+      }
+
+      function renderBatch(event) {
+        batchId.textContent = event.batch_id;
+        sampleId.textContent = event.sample_id;
+        accelX.textContent = formatSensorValue(event.accel.x);
+        accelY.textContent = formatSensorValue(event.accel.y);
+        accelZ.textContent = formatSensorValue(event.accel.z);
+        gyroX.textContent = formatSensorValue(event.gyro.x);
+        gyroY.textContent = formatSensorValue(event.gyro.y);
+        gyroZ.textContent = formatSensorValue(event.gyro.z);
+        magX.textContent = formatSensorValue(event.mag.x);
+        magY.textContent = formatSensorValue(event.mag.y);
+        magZ.textContent = formatSensorValue(event.mag.z);
+        setPosture(event.posture.state, event.posture.label);
+      }
+
+      function resetReadings() {
+        batchId.textContent = "--";
+        sampleId.textContent = "--";
+        accelX.textContent = "--";
+        accelY.textContent = "--";
+        accelZ.textContent = "--";
+        gyroX.textContent = "--";
+        gyroY.textContent = "--";
+        gyroZ.textContent = "--";
+        magX.textContent = "--";
+        magY.textContent = "--";
+        magZ.textContent = "--";
+      }
+
+      function applySessionState(event) {
+        clientStarted = event.running;
+        clientStopping = event.running && event.status === "Stopping client...";
+        clientFailed = false;
+        updateButtons();
+
+        if (!event.running) {
+          sessionId.textContent = "--";
+          resetReadings();
+          setPosture("unknown", "Waiting for baseline");
+          status.textContent = "Ready to start.";
+          return;
+        }
+
+        sessionId.textContent = event.session_id;
+        if (event.latest_batch) {
+          renderBatch(event.latest_batch);
+        } else {
+          resetReadings();
+          setPosture(event.posture.state, event.posture.label);
+        }
+        status.textContent = event.status;
+      }
+
       events.onopen = () => {
         eventsConnected = true;
         updateButtons();
@@ -75,40 +157,14 @@
       events.onmessage = (message) => {
         const event = JSON.parse(message.data);
 
-        if (event.type === "session") {
-          clientStarted = true;
-          clientStopping = false;
-          clientFailed = false;
-          updateButtons();
-          sessionId.textContent = event.session_id;
-          batchId.textContent = "--";
-          sampleId.textContent = "--";
-          accelX.textContent = "--";
-          accelY.textContent = "--";
-          accelZ.textContent = "--";
-          gyroX.textContent = "--";
-          gyroY.textContent = "--";
-          gyroZ.textContent = "--";
-          magX.textContent = "--";
-          magY.textContent = "--";
-          magZ.textContent = "--";
-          status.textContent = "Connected; waiting for IMU data.";
+        if (event.type === "session" || event.type === "snapshot") {
+          applySessionState(event);
         } else if (event.type === "batch") {
           clientStarted = true;
           clientStopping = false;
           updateButtons();
           sessionId.textContent = event.session_id;
-          batchId.textContent = event.batch_id;
-          sampleId.textContent = event.sample_id;
-          accelX.textContent = formatSensorValue(event.accel.x);
-          accelY.textContent = formatSensorValue(event.accel.y);
-          accelZ.textContent = formatSensorValue(event.accel.z);
-          gyroX.textContent = formatSensorValue(event.gyro.x);
-          gyroY.textContent = formatSensorValue(event.gyro.y);
-          gyroZ.textContent = formatSensorValue(event.gyro.z);
-          magX.textContent = formatSensorValue(event.mag.x);
-          magY.textContent = formatSensorValue(event.mag.y);
-          magZ.textContent = formatSensorValue(event.mag.z);
+          renderBatch(event);
           status.textContent = "Receiving IMU data.";
         } else if (event.type === "status") {
           if (event.message === "Stopping client...") {
@@ -129,6 +185,7 @@
           clientStarted = false;
           clientStopping = false;
           updateButtons();
+          setPosture("unknown", "Session ended");
         }
       };
 

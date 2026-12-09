@@ -15,7 +15,6 @@ CONTROL_CHARACTERISTIC_UUID = "b4ca5883-0b7f-4f90-bd7d-9f876d85c821"
 NOTIFICATION_TIMEOUT_SECONDS = 3
 PACKET_FORMAT = "<HH3f3f3f"
 
-SessionCallback = Callable[[str], None]
 StatusCallback = Callable[[str], None]
 Vector3 = tuple[float, float, float]
 BatchCallback = Callable[[str, int, int, Vector3, Vector3, Vector3], None]
@@ -39,11 +38,12 @@ def first_sample_imu(
 
 async def main(
     device_address: str = address,
-    on_session: SessionCallback | None = None,
     on_status: StatusCallback | None = None,
     on_batch: BatchCallback | None = None,
     stop_event: threading.Event | None = None,
+    session_id: str | None = None,
 ) -> None:
+    logical_session_id = session_id or str(uuid.uuid4())
     db = sqlite3.connect("db_files/posture.db")
     try:
         while stop_event is None or not stop_event.is_set():
@@ -59,12 +59,11 @@ async def main(
                     if stop_event is not None and stop_event.is_set():
                         break
                     device_id = device.name
-                    session_id = str(uuid.uuid4())
                     database_error: sqlite3.Error | None = None
 
                     print(f"Connected to {device_address}")
                     print(f"Device ID: {device_id}")
-                    print(f"Session ID: {session_id}")
+                    print(f"Session ID: {logical_session_id}")
 
                     def on_notification(
                         sender: BleakGATTCharacteristic, data: bytearray
@@ -101,7 +100,7 @@ async def main(
                             rows.append(
                                 (
                                     device_id,
-                                    session_id,
+                                    logical_session_id,
                                     sample_id,
                                     sample_estimated_timestamp.isoformat(
                                         timespec="milliseconds"
@@ -120,7 +119,7 @@ async def main(
 
                         print(
                             f"END BATCH #{batch_id} for {device_id} "
-                            f"with session ID {session_id}"
+                            f"with session ID {logical_session_id}"
                         )
                         try:
                             with db:
@@ -136,7 +135,14 @@ async def main(
                         first_sample = first_sample_imu(samples)
                         if on_batch is not None and first_sample is not None:
                             batch_id, sample_id, accel, gyro, mag = first_sample
-                            on_batch(session_id, batch_id, sample_id, accel, gyro, mag)
+                            on_batch(
+                                logical_session_id,
+                                batch_id,
+                                sample_id,
+                                accel,
+                                gyro,
+                                mag,
+                            )
 
                     await client.start_notify(CHARACTERISTIC_UUID, on_notification)
                     print("Subscribed to notifications")
@@ -144,8 +150,6 @@ async def main(
                     await client.write_gatt_char(
                         CONTROL_CHARACTERISTIC_UUID, b"READY", response=True
                     )
-                    if on_session is not None:
-                        on_session(session_id)
                     if on_status is not None:
                         on_status("Connected; waiting for IMU data.")
 

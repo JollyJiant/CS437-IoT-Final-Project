@@ -1,39 +1,67 @@
 import asyncio
 import json
 import logging
+import math
 import queue
 import sqlite3
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ble_client import (
-    BatchCallback,
-    SessionCallback,
-    StatusCallback,
-    Vector3,
-    main as run_ble_client,
-)
+from ble_client import Vector3, main as run_ble_client
 
 HOST = "0.0.0.0"
 PORT = 8000
+POSTURE_THRESHOLD_DEGREES = 10
+POSTURE_THRESHOLD_EPSILON_DEGREES = 1e-9
 WEB_PAGE = Path(__file__).resolve().parent / "web" / "index.html"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def posture_from_acceleration(
+    baseline: Vector3 | None,
+    acceleration: Vector3,
+) -> tuple[Vector3 | None, str, str]:
+    if not all(math.isfinite(value) for value in acceleration):
+        return baseline, "unknown", "Unable to evaluate posture"
+
+    magnitude = math.hypot(*acceleration)
+    if magnitude == 0:
+        return baseline, "unknown", "Unable to evaluate posture"
+
+    if baseline is None:
+        return acceleration, "good", "Good posture (baseline captured)"
+
+    baseline_magnitude = math.hypot(*baseline)
+    if not math.isfinite(baseline_magnitude) or baseline_magnitude == 0:
+        return baseline, "unknown", "Unable to evaluate posture"
+
+    dot_product = sum(reference * current for reference, current in zip(baseline, acceleration))
+    cosine = max(-1.0, min(1.0, dot_product / (baseline_magnitude * magnitude)))
+    deviation_degrees = math.degrees(math.acos(cosine))
+    if deviation_degrees > (
+        POSTURE_THRESHOLD_DEGREES + POSTURE_THRESHOLD_EPSILON_DEGREES
+    ):
+        return baseline, "bad", "Bad posture"
+    return baseline, "good", "Good posture"
+
+
 class EventHub:
     def __init__(self) -> None:
         self._subscribers: set[queue.Queue[str]] = set()
         self._lock = threading.Lock()
+        self._session: dict[str, Any] | None = None
 
     def subscribe(self) -> queue.Queue[str]:
         subscriber: queue.Queue[str] = queue.Queue()
         with self._lock:
             self._subscribers.add(subscriber)
+            subscriber.put(json.dumps(self._snapshot_locked()))
         return subscriber
 
     def unsubscribe(self, subscriber: queue.Queue[str]) -> None:
@@ -41,25 +69,107 @@ class EventHub:
             self._subscribers.discard(subscriber)
 
     def publish(self, event: dict[str, Any]) -> None:
-        message = json.dumps(event)
         with self._lock:
-            subscribers = tuple(self._subscribers)
-        for subscriber in subscribers:
+            self._publish_locked(event)
+
+    def _publish_locked(self, event: dict[str, Any]) -> None:
+        message = json.dumps(event)
+        for subscriber in tuple(self._subscribers):
             subscriber.put(message)
+
+    def _snapshot_locked(self, event_type: str = "snapshot") -> dict[str, Any]:
+        if self._session is None:
+            return {"type": event_type, "running": False}
+
+        return {
+            "type": event_type,
+            "running": True,
+            "session_id": self._session["session_id"],
+            "status": self._session["status"],
+            "posture": self._session["posture"],
+            "latest_batch": self._session["latest_batch"],
+        }
+
+    def begin_session(self, session_id: str) -> None:
+        with self._lock:
+            self._session = {
+                "session_id": session_id,
+                "status": "Starting client...",
+                "baseline": None,
+                "posture": {
+                    "state": "unknown",
+                    "label": "Waiting for baseline",
+                },
+                "latest_batch": None,
+            }
+            self._publish_locked(self._snapshot_locked("session"))
+
+    def end_session(self, session_id: str) -> None:
+        with self._lock:
+            if self._session is None or self._session["session_id"] != session_id:
+                return
+            self._session = None
+            self._publish_locked({"type": "stopped", "session_id": session_id})
+
+    def publish_status(self, session_id: str, message: str) -> None:
+        with self._lock:
+            if self._session is None or self._session["session_id"] != session_id:
+                return
+            self._session["status"] = message
+            self._publish_locked(
+                {"type": "status", "session_id": session_id, "message": message}
+            )
+
+    def publish_error(self, session_id: str, message: str) -> None:
+        with self._lock:
+            if self._session is None or self._session["session_id"] != session_id:
+                return
+            self._session["status"] = message
+            self._publish_locked(
+                {"type": "error", "session_id": session_id, "message": message}
+            )
+
+    def publish_batch(
+        self,
+        session_id: str,
+        batch_id: int,
+        sample_id: int,
+        accel: Vector3,
+        gyro: Vector3,
+        mag: Vector3,
+    ) -> None:
+        with self._lock:
+            if self._session is None or self._session["session_id"] != session_id:
+                return
+
+            baseline, state, label = posture_from_acceleration(
+                self._session["baseline"], accel
+            )
+            self._session["baseline"] = baseline
+            self._session["posture"] = {"state": state, "label": label}
+            event = {
+                "type": "batch",
+                "session_id": session_id,
+                "batch_id": batch_id,
+                "sample_id": sample_id,
+                "accel": {"x": accel[0], "y": accel[1], "z": accel[2]},
+                "gyro": {"x": gyro[0], "y": gyro[1], "z": gyro[2]},
+                "mag": {"x": mag[0], "y": mag[1], "z": mag[2]},
+                "posture": self._session["posture"],
+            }
+            self._session["latest_batch"] = event
+            self._publish_locked(event)
 
 
 events = EventHub()
 client_lock = threading.Lock()
 client_thread: threading.Thread | None = None
 client_stop_event: threading.Event | None = None
+active_session_id: str | None = None
 
 
-def publish_session(session_id: str) -> None:
-    events.publish({"type": "session", "session_id": session_id})
-
-
-def publish_status(message: str) -> None:
-    events.publish({"type": "status", "message": message})
+def publish_status(session_id: str, message: str) -> None:
+    events.publish_status(session_id, message)
 
 
 def publish_batch(
@@ -70,52 +180,45 @@ def publish_batch(
     gyro: Vector3,
     mag: Vector3,
 ) -> None:
-    events.publish(
-        {
-            "type": "batch",
-            "session_id": session_id,
-            "batch_id": batch_id,
-            "sample_id": sample_id,
-            "accel": {"x": accel[0], "y": accel[1], "z": accel[2]},
-            "gyro": {"x": gyro[0], "y": gyro[1], "z": gyro[2]},
-            "mag": {"x": mag[0], "y": mag[1], "z": mag[2]},
-        }
-    )
+    events.publish_batch(session_id, batch_id, sample_id, accel, gyro, mag)
 
 
-def run_client(stop_event: threading.Event) -> None:
-    global client_thread, client_stop_event
+def run_client(session_id: str, stop_event: threading.Event) -> None:
+    global active_session_id, client_thread, client_stop_event
 
     try:
         asyncio.run(
             run_ble_client(
-                on_session=publish_session,
-                on_status=publish_status,
+                on_status=lambda message: publish_status(session_id, message),
                 on_batch=publish_batch,
                 stop_event=stop_event,
+                session_id=session_id,
             )
         )
     except sqlite3.Error as error:
         logger.exception("BLE client stopped because SQLite failed")
-        events.publish({"type": "error", "message": f"SQLite error: {error}"})
+        events.publish_error(session_id, f"SQLite error: {error}")
     finally:
         with client_lock:
             if client_thread is threading.current_thread():
                 client_thread = None
                 client_stop_event = None
-        events.publish({"type": "stopped"})
+                active_session_id = None
+        events.end_session(session_id)
 
 
 def start_client() -> bool:
-    global client_thread, client_stop_event
+    global active_session_id, client_thread, client_stop_event
 
     with client_lock:
         if client_thread is not None and client_thread.is_alive():
             return False
+        active_session_id = str(uuid.uuid4())
         client_stop_event = threading.Event()
+        events.begin_session(active_session_id)
         client_thread = threading.Thread(
             target=run_client,
-            args=(client_stop_event,),
+            args=(active_session_id, client_stop_event),
             name="ble-client",
             daemon=True,
         )
@@ -124,6 +227,7 @@ def start_client() -> bool:
 
 
 def stop_client() -> bool:
+    session_id: str | None
     with client_lock:
         if (
             client_thread is None
@@ -131,9 +235,11 @@ def stop_client() -> bool:
             or not client_thread.is_alive()
         ):
             return False
-        publish_status("Stopping client...")
+        session_id = active_session_id
         client_stop_event.set()
 
+    if session_id is not None:
+        publish_status(session_id, "Stopping client...")
     return True
 
 
