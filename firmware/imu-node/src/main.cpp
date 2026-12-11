@@ -6,7 +6,9 @@
 #include <BLEDevice.h>
 #include <BLEServer.h>
 
-#define bleServerName "IMU_NODE_0"
+#ifndef IMU_NODE_NAME
+#define IMU_NODE_NAME "IMU_NODE_0"
+#endif
 
 #define SERVICE_UUID        "ee00f67e-97ca-4c37-8b5e-2137fd7dbe83"
 #define CHARACTERISTIC_UUID "05ef3990-a968-4b05-81b0-550f9a8a1344"
@@ -61,7 +63,7 @@ size_t bufferedPackets = 0;
 constexpr uint16_t BLE_LOCAL_MTU = 517;
 
 void initializeBLE() {
-  BLEDevice::init(bleServerName);
+  BLEDevice::init(IMU_NODE_NAME);
   BLEDevice::setMTU(BLE_LOCAL_MTU);
 
   pServer = BLEDevice::createServer();

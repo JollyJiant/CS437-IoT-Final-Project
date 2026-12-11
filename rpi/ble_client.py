@@ -6,18 +6,26 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
-from bleak import BleakClient, BleakGATTCharacteristic, BleakScanner
+from bleak import (
+    AdvertisementData,
+    BLEDevice,
+    BleakClient,
+    BleakGATTCharacteristic,
+    BleakScanner,
+)
 from bleak.exc import BleakError
 
-address = "C4:9E:7E:18:A6:A1"
+
+NODE_IDS = ("IMU_NODE_0", "IMU_NODE_1")
 CHARACTERISTIC_UUID = "05ef3990-a968-4b05-81b0-550f9a8a1344"
 CONTROL_CHARACTERISTIC_UUID = "b4ca5883-0b7f-4f90-bd7d-9f876d85c821"
 NOTIFICATION_TIMEOUT_SECONDS = 3
 PACKET_FORMAT = "<HH3f3f3f"
+RECONNECT_DELAY_SECONDS = 2
 
-StatusCallback = Callable[[str], None]
+StatusCallback = Callable[[str, str], None]
 Vector3 = tuple[float, float, float]
-BatchCallback = Callable[[str, int, int, Vector3, Vector3, Vector3], None]
+BatchCallback = Callable[[str, str, int, int, Vector3, Vector3, Vector3], None]
 
 
 def first_sample_imu(
@@ -37,7 +45,6 @@ def first_sample_imu(
 
 
 async def main(
-    device_address: str = address,
     on_status: StatusCallback | None = None,
     on_batch: BatchCallback | None = None,
     stop_event: threading.Event | None = None,
@@ -45,24 +52,57 @@ async def main(
 ) -> None:
     logical_session_id = session_id or str(uuid.uuid4())
     db = sqlite3.connect("db_files/posture.db")
-    try:
-        while stop_event is None or not stop_event.is_set():
-            notification_received = asyncio.Event()
+
+    def stop_requested() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    if stop_requested():
+        db.close()
+        return
+
+    latest_devices: dict[str, BLEDevice] = {}
+    device_available = {node_id: asyncio.Event() for node_id in NODE_IDS}
+
+    def on_advertisement(
+        device: BLEDevice, advertisement_data: AdvertisementData
+    ) -> None:
+        node_id = advertisement_data.local_name or device.name
+        if node_id in device_available:
+            latest_devices[node_id] = device
+            device_available[node_id].set()
+
+    def publish_status(node_id: str, message: str) -> None:
+        print(f"{node_id}: {message}")
+        if on_status is not None:
+            on_status(node_id, message)
+
+    async def run_node(node_id: str) -> None:
+        notification_received = asyncio.Event()
+
+        while not stop_requested():
+            publish_status(node_id, f"Waiting for {node_id}...")
+            while not stop_requested() and not device_available[node_id].is_set():
+                try:
+                    await asyncio.wait_for(
+                        device_available[node_id].wait(), timeout=0.25
+                    )
+                except TimeoutError:
+                    continue
+            if stop_requested():
+                return
+
+            device = latest_devices[node_id]
+            device_available[node_id].clear()
+            notification_received.clear()
+            database_error: sqlite3.Error | None = None
 
             try:
-                device = await BleakScanner.find_device_by_address(device_address, timeout=5)
-                if stop_event is not None and stop_event.is_set():
-                    break
-                if device is None:
-                    raise BleakError(f"BLE device not found: {device_address}")
-                async with BleakClient(device_address) as client:
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    device_id = device.name
-                    database_error: sqlite3.Error | None = None
+                publish_status(node_id, f"Connecting to {node_id}...")
+                async with BleakClient(device) as client:
+                    if stop_requested():
+                        return
 
-                    print(f"Connected to {device_address}")
-                    print(f"Device ID: {device_id}")
+                    print(f"Connected to {node_id} ({device.address})")
                     print(f"Session ID: {logical_session_id}")
 
                     def on_notification(
@@ -99,7 +139,7 @@ async def main(
                             )
                             rows.append(
                                 (
-                                    device_id,
+                                    node_id,
                                     logical_session_id,
                                     sample_id,
                                     sample_estimated_timestamp.isoformat(
@@ -118,7 +158,7 @@ async def main(
                             )
 
                         print(
-                            f"END BATCH #{batch_id} for {device_id} "
+                            f"END BATCH #{batch_id} for {node_id} "
                             f"with session ID {logical_session_id}"
                         )
                         try:
@@ -136,6 +176,7 @@ async def main(
                         if on_batch is not None and first_sample is not None:
                             batch_id, sample_id, accel, gyro, mag = first_sample
                             on_batch(
+                                node_id,
                                 logical_session_id,
                                 batch_id,
                                 sample_id,
@@ -145,30 +186,25 @@ async def main(
                             )
 
                     await client.start_notify(CHARACTERISTIC_UUID, on_notification)
-                    print("Subscribed to notifications")
-
                     await client.write_gatt_char(
                         CONTROL_CHARACTERISTIC_UUID, b"READY", response=True
                     )
-                    if on_status is not None:
-                        on_status("Connected; waiting for IMU data.")
+                    publish_status(node_id, "Connected; waiting for IMU data.")
 
-                    while stop_event is None or not stop_event.is_set():
+                    while not stop_requested():
                         try:
                             await asyncio.wait_for(
                                 notification_received.wait(),
                                 timeout=NOTIFICATION_TIMEOUT_SECONDS,
                             )
                         except TimeoutError:
-                            if stop_event is not None and stop_event.is_set():
+                            if stop_requested():
                                 break
                             message = (
                                 "No notifications received after "
                                 f"{NOTIFICATION_TIMEOUT_SECONDS} seconds"
                             )
-                            print(message)
-                            if on_status is not None:
-                                on_status(message)
+                            publish_status(node_id, message)
                             break
 
                         notification_received.clear()
@@ -176,17 +212,23 @@ async def main(
                             raise database_error
 
             except (BleakError, OSError, EOFError) as error:
-                print(f"BLE connection error: {error!r}")
-                if on_status is not None:
-                    on_status(f"BLE connection error: {error!r}")
+                publish_status(node_id, f"BLE connection error: {error!r}")
 
-            if stop_event is not None and stop_event.is_set():
-                break
+            if stop_requested():
+                return
 
-            print("Retrying connection in 2 seconds...")
-            if on_status is not None:
-                on_status("Retrying connection in 2 seconds...")
-            await asyncio.sleep(2)
+            publish_status(node_id, "Retrying connection...")
+            await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+
+    try:
+        async with BleakScanner(detection_callback=on_advertisement):
+            tasks = [asyncio.create_task(run_node(node_id)) for node_id in NODE_IDS]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         db.close()
 

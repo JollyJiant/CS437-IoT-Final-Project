@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ble_client import Vector3, main as run_ble_client
+from ble_client import NODE_IDS, Vector3, main as run_ble_client
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -52,6 +52,14 @@ class EventHub:
             return {
                 "type": event_type,
                 "running": False,
+                "nodes": {
+                    node_id: {
+                        "status": "Client stopped",
+                        "baseline_accel": None,
+                        "latest_batch": None,
+                    }
+                    for node_id in NODE_IDS
+                },
             }
 
         return {
@@ -59,8 +67,14 @@ class EventHub:
             "running": True,
             "session_id": self._session["session_id"],
             "status": self._session["status"],
-            "baseline_accel": self._session["baseline_accel"],
-            "latest_batch": self._session["latest_batch"],
+            "nodes": {
+                node_id: {
+                    "status": node["status"],
+                    "baseline_accel": node["baseline_accel"],
+                    "latest_batch": node["latest_batch"],
+                }
+                for node_id, node in self._session["nodes"].items()
+            },
         }
 
     def begin_session(self, session_id: str) -> None:
@@ -68,9 +82,15 @@ class EventHub:
             self._session = {
                 "session_id": session_id,
                 "status": "Starting client...",
-                "baseline": None,
-                "baseline_accel": None,
-                "latest_batch": None,
+                "nodes": {
+                    node_id: {
+                        "status": f"Waiting for {node_id}...",
+                        "baseline": None,
+                        "baseline_accel": None,
+                        "latest_batch": None,
+                    }
+                    for node_id in NODE_IDS
+                },
             }
             self._publish_locked(self._snapshot_locked("session"))
 
@@ -81,13 +101,22 @@ class EventHub:
             self._session = None
             self._publish_locked({"type": "stopped", "session_id": session_id})
 
-    def publish_status(self, session_id: str, message: str) -> None:
+    def publish_status(self, session_id: str, node_id: str, message: str) -> None:
         with self._lock:
-            if self._session is None or self._session["session_id"] != session_id:
+            if (
+                self._session is None
+                or self._session["session_id"] != session_id
+                or node_id not in self._session["nodes"]
+            ):
                 return
-            self._session["status"] = message
+            self._session["nodes"][node_id]["status"] = message
             self._publish_locked(
-                {"type": "status", "session_id": session_id, "message": message}
+                {
+                    "type": "status",
+                    "session_id": session_id,
+                    "node_id": node_id,
+                    "message": message,
+                }
             )
 
     def publish_error(self, session_id: str, message: str) -> None:
@@ -99,9 +128,23 @@ class EventHub:
                 {"type": "error", "session_id": session_id, "message": message}
             )
 
+    def publish_session_status(self, session_id: str, message: str) -> None:
+        with self._lock:
+            if self._session is None or self._session["session_id"] != session_id:
+                return
+            self._session["status"] = message
+            self._publish_locked(
+                {
+                    "type": "session_status",
+                    "session_id": session_id,
+                    "message": message,
+                }
+            )
+
     def publish_batch(
         self,
         session_id: str,
+        node_id: str,
         batch_id: int,
         sample_id: int,
         accel: Vector3,
@@ -109,17 +152,22 @@ class EventHub:
         mag: Vector3,
     ) -> None:
         with self._lock:
-            if self._session is None or self._session["session_id"] != session_id:
+            if (
+                self._session is None
+                or self._session["session_id"] != session_id
+                or node_id not in self._session["nodes"]
+            ):
                 return
 
-            baseline = self._session["baseline"]
+            node = self._session["nodes"][node_id]
+            baseline = node["baseline"]
             baseline_captured = False
             if baseline is None and all(math.isfinite(value) for value in accel):
                 magnitude = math.hypot(*accel)
                 if math.isfinite(magnitude) and magnitude > 0:
                     baseline = accel
-                    self._session["baseline"] = baseline
-                    self._session["baseline_accel"] = {
+                    node["baseline"] = baseline
+                    node["baseline_accel"] = {
                         "x": accel[0],
                         "y": accel[1],
                         "z": accel[2],
@@ -128,15 +176,16 @@ class EventHub:
             event = {
                 "type": "batch",
                 "session_id": session_id,
+                "node_id": node_id,
                 "batch_id": batch_id,
                 "sample_id": sample_id,
                 "accel": {"x": accel[0], "y": accel[1], "z": accel[2]},
                 "gyro": {"x": gyro[0], "y": gyro[1], "z": gyro[2]},
                 "mag": {"x": mag[0], "y": mag[1], "z": mag[2]},
-                "baseline_accel": self._session["baseline_accel"],
+                "baseline_accel": node["baseline_accel"],
                 "baseline_captured": baseline_captured,
             }
-            self._session["latest_batch"] = event
+            node["latest_batch"] = event
             self._publish_locked(event)
 
 
@@ -147,11 +196,12 @@ client_stop_event: threading.Event | None = None
 active_session_id: str | None = None
 
 
-def publish_status(session_id: str, message: str) -> None:
-    events.publish_status(session_id, message)
+def publish_status(session_id: str, node_id: str, message: str) -> None:
+    events.publish_status(session_id, node_id, message)
 
 
 def publish_batch(
+    node_id: str,
     session_id: str,
     batch_id: int,
     sample_id: int,
@@ -159,7 +209,7 @@ def publish_batch(
     gyro: Vector3,
     mag: Vector3,
 ) -> None:
-    events.publish_batch(session_id, batch_id, sample_id, accel, gyro, mag)
+    events.publish_batch(session_id, node_id, batch_id, sample_id, accel, gyro, mag)
 
 
 def run_client(session_id: str, stop_event: threading.Event) -> None:
@@ -168,7 +218,9 @@ def run_client(session_id: str, stop_event: threading.Event) -> None:
     try:
         asyncio.run(
             run_ble_client(
-                on_status=lambda message: publish_status(session_id, message),
+                on_status=lambda node_id, message: publish_status(
+                    session_id, node_id, message
+                ),
                 on_batch=publish_batch,
                 stop_event=stop_event,
                 session_id=session_id,
@@ -218,7 +270,7 @@ def stop_client() -> bool:
         client_stop_event.set()
 
     if session_id is not None:
-        publish_status(session_id, "Stopping client...")
+        events.publish_session_status(session_id, "Stopping client...")
     return True
 
 

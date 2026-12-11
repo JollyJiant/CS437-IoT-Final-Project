@@ -12,8 +12,6 @@
     <p id="status">Connecting to the Raspberry Pi...</p>
 
     <div>Session ID: <span id="session-id">--</span></div>
-    <div>Batch ID: <span id="batch-id">--</span></div>
-    <div>Sample ID: <span id="sample-id">--</span></div>
     <div>
       <label for="sensitivity-slider">Bad posture threshold:</label>
     </div>
@@ -29,56 +27,73 @@
       >
     </div>
     <div><span id="sensitivity-value">10°</span></div>
-    <div>
-      Posture:
-      <span
-        id="posture-indicator"
-        role="img"
-        aria-label="Posture unknown"
-        style="display:inline-block;width:1em;height:1em;background-color:gray;vertical-align:middle;"
-      ></span>
-      <span id="posture-label">Waiting for baseline</span>
-    </div>
-    <div>Accelerometer (m/s^2):</div>
-    <div>&nbsp;&nbsp;X: <span id="accel-x">--</span></div>
-    <div>&nbsp;&nbsp;Y: <span id="accel-y">--</span></div>
-    <div>&nbsp;&nbsp;Z: <span id="accel-z">--</span></div>
-    <div>Gyroscope: (rad/s)</div>
-    <div>&nbsp;&nbsp;X: <span id="gyro-x">--</span></div>
-    <div>&nbsp;&nbsp;Y: <span id="gyro-y">--</span></div>
-    <div>&nbsp;&nbsp;Z: <span id="gyro-z">--</span></div>
-    <div>Magnetometer (uT):</div>
-    <div>&nbsp;&nbsp;X: <span id="mag-x">--</span></div>
-    <div>&nbsp;&nbsp;Y: <span id="mag-y">--</span></div>
-    <div>&nbsp;&nbsp;Z: <span id="mag-z">--</span></div>
+    <main id="nodes"></main>
+
+    <template id="node-template">
+      <section class="node-panel">
+        <h2 data-field="title"></h2>
+        <div>Status: <span data-field="status">Client stopped</span></div>
+        <div>Batch ID: <span data-field="batch-id">--</span></div>
+        <div>Sample ID: <span data-field="sample-id">--</span></div>
+        <div>
+          Posture:
+          <span
+            data-field="posture-indicator"
+            role="img"
+            aria-label="Posture unknown"
+            style="display:inline-block;width:1em;height:1em;background-color:gray;vertical-align:middle;"
+          ></span>
+          <span data-field="posture-label">Waiting for baseline</span>
+        </div>
+        <div>Accelerometer (m/s^2):</div>
+        <div>&nbsp;&nbsp;X: <span data-field="accel-x">--</span></div>
+        <div>&nbsp;&nbsp;Y: <span data-field="accel-y">--</span></div>
+        <div>&nbsp;&nbsp;Z: <span data-field="accel-z">--</span></div>
+        <div>Gyroscope: (rad/s)</div>
+        <div>&nbsp;&nbsp;X: <span data-field="gyro-x">--</span></div>
+        <div>&nbsp;&nbsp;Y: <span data-field="gyro-y">--</span></div>
+        <div>&nbsp;&nbsp;Z: <span data-field="gyro-z">--</span></div>
+        <div>Magnetometer (uT):</div>
+        <div>&nbsp;&nbsp;X: <span data-field="mag-x">--</span></div>
+        <div>&nbsp;&nbsp;Y: <span data-field="mag-y">--</span></div>
+        <div>&nbsp;&nbsp;Z: <span data-field="mag-z">--</span></div>
+      </section>
+    </template>
 
     <script>
+      const NODE_IDS = ["IMU_NODE_0", "IMU_NODE_1"];
       const startButton = document.getElementById("start-button");
       const stopButton = document.getElementById("stop-button");
       const status = document.getElementById("status");
       const sessionId = document.getElementById("session-id");
-      const batchId = document.getElementById("batch-id");
-      const sampleId = document.getElementById("sample-id");
       const sensitivitySlider = document.getElementById("sensitivity-slider");
       const sensitivityValue = document.getElementById("sensitivity-value");
-      const postureIndicator = document.getElementById("posture-indicator");
-      const postureLabel = document.getElementById("posture-label");
-      const accelX = document.getElementById("accel-x");
-      const accelY = document.getElementById("accel-y");
-      const accelZ = document.getElementById("accel-z");
-      const gyroX = document.getElementById("gyro-x");
-      const gyroY = document.getElementById("gyro-y");
-      const gyroZ = document.getElementById("gyro-z");
-      const magX = document.getElementById("mag-x");
-      const magY = document.getElementById("mag-y");
-      const magZ = document.getElementById("mag-z");
+      const nodeTemplate = document.getElementById("node-template");
+      const nodeContainer = document.getElementById("nodes");
       const events = new EventSource("/api/events");
+      const nodePanels = new Map();
+      const nodeStates = new Map();
       let eventsConnected = false;
       let clientStarted = false;
       let clientStopping = false;
       let clientFailed = false;
-      let latestBatch = null;
-      let baselineAcceleration = null;
+
+      for (const nodeId of NODE_IDS) {
+        const panel = nodeTemplate.content.firstElementChild.cloneNode(true);
+        const fields = Object.fromEntries(
+          [...panel.querySelectorAll("[data-field]")].map((element) => [
+            element.dataset.field,
+            element,
+          ]),
+        );
+        fields.title.textContent = nodeId;
+        nodeContainer.appendChild(panel);
+        nodePanels.set(nodeId, fields);
+        nodeStates.set(nodeId, {
+          latestBatch: null,
+          baselineAcceleration: null,
+        });
+      }
 
       function updateButtons() {
         startButton.disabled = !eventsConnected || clientStarted || clientStopping;
@@ -90,7 +105,7 @@
         return Number(value).toFixed(2);
       }
 
-      function setPosture(state, label) {
+      function setPosture(fields, state, label) {
         const colors = {
           unknown: "gray",
           good: "green",
@@ -102,9 +117,9 @@
           bad: "Bad posture",
         };
 
-        postureIndicator.style.backgroundColor = colors[state];
-        postureIndicator.setAttribute("aria-label", descriptions[state]);
-        postureLabel.textContent = label;
+        fields["posture-indicator"].style.backgroundColor = colors[state];
+        fields["posture-indicator"].setAttribute("aria-label", descriptions[state]);
+        fields["posture-label"].textContent = label;
       }
 
       function vectorMagnitude(vector) {
@@ -119,27 +134,30 @@
         return Number.isFinite(magnitude) && magnitude > 0 ? magnitude : null;
       }
 
-      function updatePosture() {
+      function updatePosture(nodeId) {
+        const fields = nodePanels.get(nodeId);
+        const nodeState = nodeStates.get(nodeId);
+        const latestBatch = nodeState.latestBatch;
         if (!latestBatch) {
-          setPosture("unknown", "Waiting for baseline");
+          setPosture(fields, "unknown", "Waiting for baseline");
           return;
         }
 
         const acceleration = latestBatch.accel;
         const accelerationMagnitude = vectorMagnitude(acceleration);
         if (accelerationMagnitude === null) {
-          setPosture("unknown", "Unable to evaluate posture");
+          setPosture(fields, "unknown", "Unable to evaluate posture");
           return;
         }
 
-        const baseline = latestBatch.baseline_accel || baselineAcceleration;
+        const baseline = latestBatch.baseline_accel || nodeState.baselineAcceleration;
         const baselineMagnitude = vectorMagnitude(baseline);
         if (baselineMagnitude === null) {
-          setPosture("unknown", "Waiting for baseline");
+          setPosture(fields, "unknown", "Waiting for baseline");
           return;
         }
         if (latestBatch.baseline_captured) {
-          setPosture("good", "Good posture (baseline captured)");
+          setPosture(fields, "good", "Good posture (baseline captured)");
           return;
         }
 
@@ -154,43 +172,48 @@
         );
         const deviationDegrees = Math.acos(cosine) * (180 / Math.PI);
         if (deviationDegrees > Number(sensitivitySlider.value) + 1e-9) {
-          setPosture("bad", "Bad posture");
+          setPosture(fields, "bad", "Bad posture");
         } else {
-          setPosture("good", "Good posture");
+          setPosture(fields, "good", "Good posture");
         }
       }
 
       function renderBatch(event) {
-        latestBatch = event;
-        baselineAcceleration = event.baseline_accel;
-        batchId.textContent = event.batch_id;
-        sampleId.textContent = event.sample_id;
-        accelX.textContent = formatSensorValue(event.accel.x);
-        accelY.textContent = formatSensorValue(event.accel.y);
-        accelZ.textContent = formatSensorValue(event.accel.z);
-        gyroX.textContent = formatSensorValue(event.gyro.x);
-        gyroY.textContent = formatSensorValue(event.gyro.y);
-        gyroZ.textContent = formatSensorValue(event.gyro.z);
-        magX.textContent = formatSensorValue(event.mag.x);
-        magY.textContent = formatSensorValue(event.mag.y);
-        magZ.textContent = formatSensorValue(event.mag.z);
-        updatePosture();
+        const fields = nodePanels.get(event.node_id);
+        const nodeState = nodeStates.get(event.node_id);
+        if (!fields || !nodeState) {
+          return;
+        }
+
+        nodeState.latestBatch = event;
+        nodeState.baselineAcceleration = event.baseline_accel;
+        fields.status.textContent = "Receiving IMU data.";
+        fields["batch-id"].textContent = event.batch_id;
+        fields["sample-id"].textContent = event.sample_id;
+        for (const sensor of ["accel", "gyro", "mag"]) {
+          for (const axis of ["x", "y", "z"]) {
+            fields[`${sensor}-${axis}`].textContent = formatSensorValue(
+              event[sensor][axis],
+            );
+          }
+        }
+        updatePosture(event.node_id);
       }
 
-      function resetReadings() {
-        latestBatch = null;
-        baselineAcceleration = null;
-        batchId.textContent = "--";
-        sampleId.textContent = "--";
-        accelX.textContent = "--";
-        accelY.textContent = "--";
-        accelZ.textContent = "--";
-        gyroX.textContent = "--";
-        gyroY.textContent = "--";
-        gyroZ.textContent = "--";
-        magX.textContent = "--";
-        magY.textContent = "--";
-        magZ.textContent = "--";
+      function resetNode(nodeId, node = {}) {
+        const fields = nodePanels.get(nodeId);
+        const nodeState = nodeStates.get(nodeId);
+        nodeState.latestBatch = null;
+        nodeState.baselineAcceleration = node.baseline_accel || null;
+        fields.status.textContent = node.status || "Waiting for client";
+        fields["batch-id"].textContent = "--";
+        fields["sample-id"].textContent = "--";
+        for (const sensor of ["accel", "gyro", "mag"]) {
+          for (const axis of ["x", "y", "z"]) {
+            fields[`${sensor}-${axis}`].textContent = "--";
+          }
+        }
+        setPosture(fields, "unknown", "Waiting for baseline");
       }
 
       function applySessionState(event) {
@@ -201,21 +224,22 @@
 
         if (!event.running) {
           sessionId.textContent = "--";
-          resetReadings();
-          setPosture("unknown", "Waiting for baseline");
+          for (const nodeId of NODE_IDS) {
+            resetNode(nodeId, event.nodes?.[nodeId]);
+          }
           status.textContent = "Ready to start.";
           return;
         }
 
         sessionId.textContent = event.session_id;
-        baselineAcceleration = event.baseline_accel;
-        if (event.latest_batch) {
-          renderBatch(event.latest_batch);
-        } else {
-          resetReadings();
-          setPosture("unknown", "Waiting for baseline");
-        }
         status.textContent = event.status;
+        for (const nodeId of NODE_IDS) {
+          const node = event.nodes?.[nodeId] || {};
+          resetNode(nodeId, node);
+          if (node.latest_batch) {
+            renderBatch(node.latest_batch);
+          }
+        }
       }
 
       events.onopen = () => {
@@ -243,13 +267,17 @@
           updateButtons();
           sessionId.textContent = event.session_id;
           renderBatch(event);
-          status.textContent = "Receiving IMU data.";
+          status.textContent = `Receiving data from ${event.node_id}.`;
         } else if (event.type === "status") {
-          if (event.message === "Stopping client...") {
-            clientStopping = true;
-            updateButtons();
+          const fields = nodePanels.get(event.node_id);
+          if (fields) {
+            fields.status.textContent = event.message;
           }
+          status.textContent = `${event.node_id}: ${event.message}`;
+        } else if (event.type === "session_status") {
+          clientStopping = event.message === "Stopping client...";
           status.textContent = event.message;
+          updateButtons();
         } else if (event.type === "error") {
           clientFailed = true;
           status.textContent = event.message;
@@ -263,7 +291,11 @@
           clientStarted = false;
           clientStopping = false;
           updateButtons();
-          setPosture("unknown", "Session ended");
+          for (const nodeId of NODE_IDS) {
+            const fields = nodePanels.get(nodeId);
+            fields.status.textContent = "Session ended";
+            setPosture(fields, "unknown", "Session ended");
+          }
         }
       };
 
@@ -290,7 +322,9 @@
 
       sensitivitySlider.addEventListener("input", () => {
         sensitivityValue.textContent = `${sensitivitySlider.value}°`;
-        updatePosture();
+        for (const nodeId of NODE_IDS) {
+          updatePosture(nodeId);
+        }
       });
 
       stopButton.addEventListener("click", async () => {
